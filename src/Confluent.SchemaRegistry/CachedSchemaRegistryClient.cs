@@ -82,6 +82,13 @@ namespace Confluent.SchemaRegistry
 
         private readonly MemoryCache latestWithMetadataBySubject = new MemoryCache(new MemoryCacheOptions());
 
+        // Requests in flight for the two caches above, shared by concurrent callers.
+        private readonly ConcurrentDictionary<string /*subject*/, Task<RegisteredSchema>> latestVersionRequests =
+            new ConcurrentDictionary<string, Task<RegisteredSchema>>();
+
+        private readonly ConcurrentDictionary<LatestWithMetadataCacheKey, Task<RegisteredSchema>> latestWithMetadataRequests =
+            new ConcurrentDictionary<LatestWithMetadataCacheKey, Task<RegisteredSchema>>();
+
         private SubjectNameStrategyDelegate keySubjectNameStrategy;
         private SubjectNameStrategyDelegate valueSubjectNameStrategy;
 
@@ -660,17 +667,46 @@ namespace Confluent.SchemaRegistry
             RegisteredSchema schema;
             if (!latestVersionBySubject.TryGetValue(subject, out schema))
             {
-                schema = await restService.GetLatestSchemaAsync(subject).ConfigureAwait(continueOnCapturedContext: false);
-                MemoryCacheEntryOptions opts = new MemoryCacheEntryOptions();
-                if (latestCacheTtlSecs > 0)
-                {
-                    opts.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(latestCacheTtlSecs);
-                }
-
-                latestVersionBySubject.Set(subject, schema, opts);
+                schema = await RequestLatestSchemaAsync(subject).ConfigureAwait(continueOnCapturedContext: false);
             }
             return schema;
         }
+
+        // Separate from the callers so that a cache hit doesn't allocate the closure.
+        private Task<RegisteredSchema> RequestLatestSchemaAsync(string subject)
+            => RequestLatestAsync(latestVersionBySubject, latestVersionRequests, subject,
+                () => restService.GetLatestSchemaAsync(subject));
+
+        private Task<RegisteredSchema> RequestLatestWithMetadataAsync(LatestWithMetadataCacheKey key)
+            => RequestLatestAsync(latestWithMetadataBySubject, latestWithMetadataRequests, key,
+                () => restService.GetLatestWithMetadataAsync(key.Subject, key.Metadata, key.IgnoreDeletedSchemas));
+
+        /// <summary>
+        ///     Request a latest schema and cache it, sharing the request between
+        ///     concurrent callers, for example when a cached schema has just expired.
+        /// </summary>
+        private Task<RegisteredSchema> RequestLatestAsync<TKey>(MemoryCache cache,
+            ConcurrentDictionary<TKey, Task<RegisteredSchema>> requests, TKey key,
+            Func<Task<RegisteredSchema>> request)
+            => requests.GetOrAddAsync(key, async _ =>
+            {
+                // Another request may have completed since the caller checked the cache.
+                if (!cache.TryGetValue(key, out RegisteredSchema schema))
+                {
+                    schema = await request().ConfigureAwait(continueOnCapturedContext: false);
+                    MemoryCacheEntryOptions opts = new MemoryCacheEntryOptions();
+                    if (latestCacheTtlSecs > 0)
+                    {
+                        opts.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(latestCacheTtlSecs);
+                    }
+
+                    cache.Set(key, schema, opts);
+                }
+
+                // The cache takes over from here. GetOrAddAsync removes failed requests itself.
+                requests.TryRemove(key, out var _);
+                return schema;
+            });
 
         private readonly struct LatestWithMetadataCacheKey : IEquatable<LatestWithMetadataCacheKey>
         {
@@ -719,14 +755,7 @@ namespace Confluent.SchemaRegistry
             RegisteredSchema schema;
             if (!latestWithMetadataBySubject.TryGetValue(cacheKey, out schema))
             {
-                schema = await restService.GetLatestWithMetadataAsync(subject, metadataSnapshot, ignoreDeletedSchemas).ConfigureAwait(continueOnCapturedContext: false);
-                MemoryCacheEntryOptions opts = new MemoryCacheEntryOptions();
-                if (latestCacheTtlSecs > 0)
-                {
-                    opts.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(latestCacheTtlSecs);
-                }
-
-                latestWithMetadataBySubject.Set(cacheKey, schema, opts);
+                schema = await RequestLatestWithMetadataAsync(cacheKey).ConfigureAwait(continueOnCapturedContext: false);
             }
             return schema;
         }
@@ -783,6 +812,8 @@ namespace Confluent.SchemaRegistry
         {
             latestVersionBySubject.Clear();
             latestWithMetadataBySubject.Clear();
+            latestVersionRequests.Clear();
+            latestWithMetadataRequests.Clear();
         }
 
         /// <summary>
@@ -796,6 +827,8 @@ namespace Confluent.SchemaRegistry
             registeredSchemaBySchemaBySubject.Clear();
             latestVersionBySubject.Clear();
             latestWithMetadataBySubject.Clear();
+            latestVersionRequests.Clear();
+            latestWithMetadataRequests.Clear();
         }
 
 
