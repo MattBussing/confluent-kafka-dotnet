@@ -55,7 +55,16 @@ namespace Confluent.SchemaRegistry.Serdes
         private bool skipKnownTypes = true;
         private ReferenceSubjectNameStrategyDelegate referenceSubjectNameStrategy;
 
-        private readonly Dictionary<string, SchemaId> schemaIdsBySubject = new Dictionary<string, SchemaId>();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SchemaId>
+            schemaIdsBySubject = new System.Collections.Concurrent.ConcurrentDictionary<string, SchemaId>();
+
+        /// <summary>
+        ///     Topics, for keys and values separately, that a schema has been resolved for.
+        ///     Later sends to them only take the lock to register or look up a new subject.
+        /// </summary>
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Topic, bool IsKey), bool>
+            resolvedTopics = new System.Collections.Concurrent.ConcurrentDictionary<(string Topic, bool IsKey), bool>();
+
         private List<int> indexArray;
 
         /// <summary>
@@ -234,7 +243,18 @@ namespace Confluent.SchemaRegistry.Serdes
                 string subject;
                 SchemaId schemaId;
                 RegisteredSchema latestSchema;
-                await serdeMutex.WaitAsync().ConfigureAwait(continueOnCapturedContext: false);
+
+                // The first send to a topic takes the lock, so that concurrent first sends don't
+                // repeat requests. After that everything is normally cached, and waiting for the
+                // lock could deadlock: under contention WaitAsync needs a thread pool thread to
+                // resume, and there may be none left if callers block on this method.
+                var topic = (context.Topic, context.Component == MessageComponentType.Key);
+                bool locked = false;
+                if (!resolvedTopics.ContainsKey(topic))
+                {
+                    await serdeMutex.WaitAsync().ConfigureAwait(continueOnCapturedContext: false);
+                    locked = true;
+                }
                 try
                 {
                     subject = await GetSubjectName(context.Topic, context.Component == MessageComponentType.Key, fullname)
@@ -248,6 +268,13 @@ namespace Confluent.SchemaRegistry.Serdes
                     }
                     else if (!schemaIdsBySubject.TryGetValue(subject, out schemaId))
                     {
+                        if (!locked)
+                        {
+                            // The subject name for this topic has changed.
+                            await serdeMutex.WaitAsync().ConfigureAwait(continueOnCapturedContext: false);
+                            locked = true;
+                        }
+
                         var references =
                             await RegisterOrGetReferences(value.Descriptor.File, context, autoRegisterSchema, skipKnownTypes)
                                 .ConfigureAwait(continueOnCapturedContext: false);
@@ -267,10 +294,18 @@ namespace Confluent.SchemaRegistry.Serdes
                         schemaIdsBySubject[subject] = schemaId;
                         subjectsRegistered.Add(subject);
                     }
+
+                    if (locked)
+                    {
+                        resolvedTopics.TryAdd(topic, true);
+                    }
                 }
                 finally
                 {
-                    serdeMutex.Release();
+                    if (locked)
+                    {
+                        serdeMutex.Release();
+                    }
                 }
 
                 if (latestSchema != null)

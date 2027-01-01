@@ -781,5 +781,96 @@ namespace Confluent.SchemaRegistry.UnitTests
             Assert.Equal(102, sDev.Id);
             Assert.Equal(2, handler.CallCount);
         }
+
+        private static Task<RegisteredSchema> GetLatest(CachedSchemaRegistryClient client, bool withMetadata)
+            => withMetadata
+                ? client.GetLatestWithMetadataAsync("orders-value",
+                    new System.Collections.Generic.Dictionary<string, string> { ["env"] = "prod" }, ignoreDeletedSchemas: false)
+                : client.GetLatestSchemaAsync("orders-value");
+
+        private static System.Net.Http.HttpResponseMessage LatestResponse(int id)
+            => new System.Net.Http.HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.StringContent(
+                    "{\"subject\":\"orders-value\",\"version\":1,\"id\":" + id + ",\"schema\":\"\\\"string\\\"\"}",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GetLatest_ConcurrentCallersShareRequest(bool withMetadata)
+        {
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var handler = new CountingHandler(async count =>
+            {
+                await release.Task.ConfigureAwait(false);
+                return LatestResponse(count);
+            });
+            using var client = CreateClientWithHandler(handler);
+
+            var calls = new Task<RegisteredSchema>[20];
+            for (var i = 0; i < calls.Length; i++)
+            {
+                calls[i] = GetLatest(client, withMetadata);
+            }
+            release.SetResult(true);
+
+            Assert.All(await Task.WhenAll(calls), schema => Assert.Equal(1, schema.Id));
+            Assert.Equal(1, (await GetLatest(client, withMetadata)).Id);
+            Assert.Equal(1, handler.CallCount);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GetLatest_FailedRequestIsNotCached(bool withMetadata)
+        {
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var handler = new CountingHandler(async count =>
+            {
+                await release.Task.ConfigureAwait(false);
+                return count > 1
+                    ? LatestResponse(count)
+                    : new System.Net.Http.HttpResponseMessage(HttpStatusCode.NotFound)
+                    {
+                        Content = new System.Net.Http.StringContent("{\"error_code\":40401,\"message\":\"Not found\"}")
+                    };
+            });
+            using var client = CreateClientWithHandler(handler);
+
+            var first = GetLatest(client, withMetadata);
+            var second = GetLatest(client, withMetadata);
+            release.SetResult(true);
+
+            await Assert.ThrowsAsync<SchemaRegistryException>(() => first);
+            await Assert.ThrowsAsync<SchemaRegistryException>(() => second);
+            Assert.Equal(2, (await GetLatest(client, withMetadata)).Id);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GetLatest_ClearLatestCachesStartsNewRequest(bool withMetadata)
+        {
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var handler = new CountingHandler(async count =>
+            {
+                if (count == 1)
+                {
+                    await release.Task.ConfigureAwait(false);
+                }
+                return LatestResponse(count);
+            });
+            using var client = CreateClientWithHandler(handler);
+
+            var beforeClear = GetLatest(client, withMetadata);
+            client.ClearLatestCaches();
+
+            Assert.Equal(2, (await GetLatest(client, withMetadata)).Id);
+            release.SetResult(true);
+            Assert.Equal(1, (await beforeClear).Id);
+        }
     }
 }
